@@ -21,9 +21,11 @@ jobs:
           python3 -m json.tool build/source-lock.json >/dev/null
       - name: Apply patches to the pinned sources
         run: |
-          test "$(find patches/libhybris -name '*.patch' | wc -l)" -eq 5
+          test "$(find patches/libhybris -name '*.patch' | wc -l)" -eq 6
           scripts/fetch-sources.sh "$RUNNER_TEMP/brun-src"
           test -f "$RUNNER_TEMP/brun-src/libhybris/hybris/common/tls_reserve.c"
           test -f "$RUNNER_TEMP/brun-src/libhybris/hybris/common/tls_patcher_aarch64.c"
           test -f "$RUNNER_TEMP/brun-src/android-headers-30/android/log.h"
+          grep -q HYBRIS_TLS_FIPS_BYPASS "$RUNNER_TEMP/brun-src/libhybris/hybris/common/tls_patcher.c"
+          grep -q __cfi_slowpath "$RUNNER_TEMP/brun-src/libhybris/hybris/common/hooks.c"
           git diff --check
