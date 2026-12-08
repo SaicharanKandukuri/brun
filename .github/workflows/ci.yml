@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  source-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5963a326750d5838078e36cf38b85af677262 # v4
+      - name: Test loader API
+        run: make check
+      - name: Check scripts and verifier
+        run: |
+          bash -n scripts/setup.sh scripts/fetch-sources.sh scripts/brun
+          python3 -m py_compile packaging/verify_libhybris.py
+          python3 -m json.tool build/source-lock.json >/dev/null
+      - name: Apply patches to the pinned sources
+        run: |
+          test "$(find patches/libhybris -name '*.patch' | wc -l)" -eq 5
+          scripts/fetch-sources.sh "$RUNNER_TEMP/brun-src"
+          test -f "$RUNNER_TEMP/brun-src/libhybris/hybris/common/tls_reserve.c"
+          test -f "$RUNNER_TEMP/brun-src/libhybris/hybris/common/tls_patcher_aarch64.c"
+          test -f "$RUNNER_TEMP/brun-src/android-headers-30/android/log.h"
+          git diff --check

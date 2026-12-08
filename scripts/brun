@@ -1,0 +1,83 @@
+#!/bin/sh
+set -eu
+
+usage()
+{
+    cat >&2 <<'EOF'
+Usage: brun [-p /vendor/or/odm/library.so] COMMAND [ARG...]
+
+Run a glibc command with the Android SPHAL bridge (libhybris-common)
+preloaded and the Bionic linker environment initialized before main(). -p
+names the root Android vendor library to load before main(); the same choice
+can be made with HYBRIS_TLS_PRELOAD. Omit both when the command loads Android
+libraries itself through hybris_dlopen. Android system partitions and
+/linkerconfig/ld.config.txt must already be visible inside the PRoot guest.
+EOF
+}
+
+while getopts ':p:' option; do
+    case "$option" in
+        p) HYBRIS_TLS_PRELOAD=$OPTARG ;;
+        *) usage; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+[ "$#" -ge 1 ] || { usage; exit 2; }
+
+if [ -n "${HYBRIS_TLS_PRELOAD:-}" ]; then
+    case "$HYBRIS_TLS_PRELOAD" in
+        /vendor/*|/odm/*) ;;
+        *) printf 'brun: root library must be under /vendor or /odm\n' >&2; exit 2 ;;
+    esac
+    case "/$HYBRIS_TLS_PRELOAD/" in
+        */../*) printf "brun: root library contains '..' path segments\n" >&2; exit 2 ;;
+    esac
+    [ -r "$HYBRIS_TLS_PRELOAD" ] || {
+        printf 'brun: root library is not readable: %s\n' "$HYBRIS_TLS_PRELOAD" >&2
+        exit 2
+    }
+    export HYBRIS_TLS_PRELOAD
+fi
+
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+bridge=${BRUN_BRIDGE_DIR:-$(CDPATH='' cd -- "$script_dir/.." && pwd)/lib}
+[ -r "$bridge/libhybris-common.so.1" ] || {
+    printf 'brun: libhybris-common.so.1 is missing from %s\n' "$bridge" >&2
+    exit 2
+}
+
+guest_path=
+old_ifs=$IFS
+IFS=:
+set -f
+for dir in ${PATH:-}; do
+    case "$dir" in
+        ''|.|/data/data/com.termux/files/*) ;;
+        *) guest_path=${guest_path:+$guest_path:}$dir ;;
+    esac
+done
+set +f
+IFS=$old_ifs
+PATH=${guest_path:+$guest_path:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+export LD_PRELOAD="$bridge/libhybris-common.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
+export LD_LIBRARY_PATH="$bridge${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export HYBRIS_LINKER_DIR="$bridge/libhybris/linker"
+vendor_subdirs=
+for dir in /vendor/lib64/* /odm/lib64/*; do
+    if [ -d "$dir" ]; then
+        vendor_subdirs="$vendor_subdirs:$dir"
+    fi
+done
+export HYBRIS_LD_LIBRARY_PATH="${HYBRIS_LD_LIBRARY_PATH:-$bridge/bionic:/system/lib64:/system_ext/lib64:/product/lib64:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/odm/lib64:/apex/com.android.runtime/lib64/bionic:/apex/com.android.i18n/lib64:/apex/com.android.tethering/lib64$vendor_subdirs}${HYBRIS_EXTRA_LIB_DIRS:+:$HYBRIS_EXTRA_LIB_DIRS}"
+
+export ANDROID_ROOT="${ANDROID_ROOT:-/system}"
+export ANDROID_DATA="${ANDROID_DATA:-/data}"
+export ANDROID_RUNTIME_ROOT="${ANDROID_RUNTIME_ROOT-}"
+export ANDROID_ART_ROOT="${ANDROID_ART_ROOT:-/apex/com.android.art}"
+export ANDROID_I18N_ROOT="${ANDROID_I18N_ROOT:-/apex/com.android.i18n}"
+export ANDROID_TZDATA_ROOT="${ANDROID_TZDATA_ROOT:-/apex/com.android.tzdata}"
+
+exec "$@"
