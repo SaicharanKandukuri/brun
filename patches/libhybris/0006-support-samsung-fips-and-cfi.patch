@@ -1,0 +1,543 @@
+Support Samsung BoringSSL FIPS integrity checks and cross-DSO CFI
+====================================================================
+
+This patch tolerates two Android/Samsung hardening mechanisms that fire when
+Android system libraries are loaded inside the glibc guest.
+
+Problem 1: FIPS text integrity self test
+----------------------------------------
+Samsung's /system/lib64/libcrypto.so is a BoringSSL build with a FIPS module.
+At load it hashes its own text and aborts on mismatch. hybris's TLS patcher
+rewrites instructions in that text (MRS TPIDR_EL0 -> branch to a thunk), so
+the hash always differs and the library aborts before it can be used.
+
+The stored value cannot simply be recomputed: the self test is HMAC-SHA256
+over the hashed range keyed with an embedded Samsung key, not plain SHA-256.
+For reference, sha256([text_start,text_end)) = 231d5c1e... while the stored
+expectation is cf3d898c...; the "Expected/Calculated" lines are only the
+checker's diagnostic, the abort is the branch that consumes its result.
+
+Three ways to handle it are added:
+  * HYBRIS_TLS_SKIP=name[,name...]  leave a library's text completely
+                                    unpatched (no TLS redirection).
+  * default (FIPS build detected)   exclude only the exported
+                                    BORINGSSL_bcm_text_start..end range from
+                                    patching, keeping it byte-identical.
+  * HYBRIS_TLS_FIPS_BYPASS=1        patch all text (TLS reads work), then
+                                    neutralize the single integrity
+                                    comparison branch. The branch is found by
+                                    locating the "FIPS integrity test" string,
+                                    the ADRP+ADD that references it, then the
+                                    following BL + CBZ.
+
+The bypass is what makes the library usable: excluding the range leaves
+BoringSSL's thread-locals (error stack, FIPS service indicator) unpatched and
+it faults on near-null TLS reads during initialization.
+
+Problem 2: cross-DSO CFI shadow
+-------------------------------
+Samsung system libraries are built with cross-DSO CFI. Indirect calls go
+through Bionic's __cfi_slowpath, which reads a shadow table set up by the real
+Bionic linker (__cfi_init). hybris replaces that linker, so the shadow pointer
+stays NULL and the check dereferences it, e.g. in Bionic libdl:
+  ldrh w8, [x9, x8]   with x9 = 0
+This is the near-null SIGSEGV/SIGBUS seen during dlopen of libmediandk.
+
+The patch hooks __cfi_slowpath and __cfi_slowpath_diag as no-ops in the
+hybris hook table, so calls bind to a stub instead of Bionic libdl. CFI is a
+hardening check; skipping it does not change library behavior.
+
+Files:
+  hybris/common/hooks.c               CFI slowpath no-op hooks
+  hybris/common/q/linker_phdr.cpp     skip gating, FIPS detection, bypass
+  hybris/common/tls_patcher.c/.h      env knobs, exclusion range, bypass
+  hybris/common/tls_patcher_aarch64.c respect the exclusion range
+
+====================================================================
+
+diff --git a/hybris/common/hooks.c b/hybris/common/hooks.c
+index 6e1c2cf..a8f38e7 100644
+--- a/hybris/common/hooks.c
++++ b/hybris/common/hooks.c
+@@ -3008,6 +3008,9 @@ int _hybris_hook_android_fdsan_close_with_tag(int fd, uint64_t tag)
+ }
+ 
+ // old property hooks for pre-android 8 approach
++static void _hybris_hook___cfi_slowpath(void) { }
++static void _hybris_hook___cfi_slowpath_diag(void) { }
++
+ static struct _hook hooks_properties[] = {
+     HOOK_INDIRECT(property_get),
+     HOOK_INDIRECT(property_set),
+@@ -3028,6 +3031,13 @@ static struct _hook hooks_properties[] = {
+ static struct _hook hooks_common[] = {
+ 
+     HOOK_DIRECT(getenv),
++    /* Samsung/system libraries built with cross-DSO CFI call into Bionic's
++     * slowpath, but the CFI shadow table is initialized by the real Bionic
++     * linker. hybris replaces that linker, so the table is never set up and
++     * the check dereferences a null shadow. CFI is a hardening feature; skip
++     * the check instead of calling into the uninitialized Bionic path. */
++    HOOK_TO(__cfi_slowpath, _hybris_hook___cfi_slowpath),
++    HOOK_TO(__cfi_slowpath_diag, _hybris_hook___cfi_slowpath_diag),
+     HOOK_DIRECT_NO_DEBUG(printf),
+     HOOK_INDIRECT(malloc),
+     HOOK_INDIRECT(aligned_alloc),
+diff --git a/hybris/common/q/linker_phdr.cpp b/hybris/common/q/linker_phdr.cpp
+index 11e064f..8b62dde 100644
+--- a/hybris/common/q/linker_phdr.cpp
++++ b/hybris/common/q/linker_phdr.cpp
+@@ -581,7 +581,7 @@ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
+   // Worst case: every instruction is MRS → (code_size / 4) * 16 = 4x code
+   // size. Page-aligned since the thunk mmap rounds up to page boundaries.
+   // This only costs virtual address space (PROT_NONE), not physical memory.
+-  if (_tls_patcher_funcs.patch_tls) {
++  if ((_tls_patcher_funcs.patch_tls && !hybris_tls_patching_skipped(name_.c_str()))) {
+     size_t thunk_reserve = 0;
+     for (size_t i = 0; i < phdr_num_; ++i) {
+       const ElfW(Phdr)* phdr = &phdr_table_[i];
+@@ -689,7 +689,7 @@ bool ElfReader::LoadSegments() {
+         prot |= PROT_READ;
+ 
+         // hybris: allow TLS patcher to modify executable segments
+-        if (_tls_patcher_funcs.patch_tls)
++        if ((_tls_patcher_funcs.patch_tls && !hybris_tls_patching_skipped(name_.c_str())))
+           prot |= PROT_WRITE;
+       }
+ 
+@@ -705,7 +705,7 @@ bool ElfReader::LoadSegments() {
+       }
+ 
+       // hybris: collect executable segments for later TLS patching
+-      if (_tls_patcher_funcs.patch_tls && (prot & PROT_EXEC) != 0) {
++      if ((_tls_patcher_funcs.patch_tls && !hybris_tls_patching_skipped(name_.c_str())) && (prot & PROT_EXEC) != 0) {
+         exec_segments.push_back({seg_addr, file_length, orig_prot});
+       }
+     }
+@@ -742,7 +742,40 @@ bool ElfReader::LoadSegments() {
+   // hybris: Two-pass TLS patching.
+   // Pass 1: count MRS TPIDR_EL0 instructions to size the thunk region exactly.
+   // Pass 2: allocate thunks and patch instructions.
+-  if (_tls_patcher_funcs.count_tls && _tls_patcher_funcs.patch_tls && !exec_segments.empty()) {
++  /* hybris: libraries that hash their own text at load (Samsung BoringSSL
++   * FIPS builds) need the hash treated specially, see the two modes below. */
++  ElfW(Addr) fips_min_vaddr = 0;
++  phdr_table_get_load_size(phdr_table_, phdr_num_, &fips_min_vaddr);
++  const uintptr_t fips_load_bias =
++      reinterpret_cast<uintptr_t>(load_start_) - static_cast<uintptr_t>(fips_min_vaddr);
++  uintptr_t fips_text_start = 0;
++  uintptr_t fips_text_end = 0;
++  int fips_bypass = 0;
++
++  if (_tls_patcher_funcs.count_tls && (_tls_patcher_funcs.patch_tls && !hybris_tls_patching_skipped(name_.c_str())) && !exec_segments.empty()) {
++    if (hybris_tls_find_exported_range(name_.c_str(), fips_load_bias,
++                                       "BORINGSSL_bcm_text_start",
++                                       "BORINGSSL_bcm_text_end",
++                                       &fips_text_start, &fips_text_end)) {
++      if (hybris_tls_fips_bypass_enabled()) {
++        /* Patch everything (TLS reads included) and then neutralize the
++         * load-time integrity comparison so the self test stops aborting. */
++        fips_bypass = 1;
++        hybris_tls_set_exclusion_range(0, 0);
++        fprintf(stderr, "HYBRIS: FIPS text in %s will have its self test bypassed\n",
++                name_.c_str());
++      } else {
++        /* Leave the hashed range byte-identical; TLS reads inside it stay
++         * unpatched, so only libraries that never touch them this way work. */
++        hybris_tls_set_exclusion_range(fips_text_start, fips_text_end);
++        fprintf(stderr, "HYBRIS: excluding FIPS-hashed text in %s: [%p, %p)\n",
++                name_.c_str(), reinterpret_cast<void*>(fips_text_start),
++                reinterpret_cast<void*>(fips_text_end));
++      }
++    } else {
++      hybris_tls_set_exclusion_range(0, 0);
++    }
++
+     // Pass 1: count
+     size_t total_mrs_count = 0;
+     for (const auto& seg : exec_segments) {
+@@ -805,6 +838,13 @@ bool ElfReader::LoadSegments() {
+       }
+     }
+ 
++    if (fips_bypass) {
++      if (hybris_tls_bypass_fips_self_test(name_.c_str(), fips_load_bias))
++        fprintf(stderr, "HYBRIS: bypassed FIPS integrity self test in %s\n", name_.c_str());
++      else
++        fprintf(stderr, "HYBRIS: could not bypass FIPS self test in %s\n", name_.c_str());
++    }
++
+     // Remove write permission from thunk region now that patching is done
+     if (thunk_region != nullptr) {
+       if (mprotect(thunk_region, thunk_size, PROT_READ | PROT_EXEC) < 0) {
+diff --git a/hybris/common/tls_patcher.c b/hybris/common/tls_patcher.c
+index df3f51f..3dc9fa7 100644
+--- a/hybris/common/tls_patcher.c
++++ b/hybris/common/tls_patcher.c
+@@ -21,7 +21,12 @@
+ #include <stdlib.h>
+ #include <stdint.h>
+ #include <string.h>
++#include <elf.h>
++#include <errno.h>
++#include <fcntl.h>
+ #include <libgen.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
+ #include <pthread.h>
+ #include <unistd.h>
+ 
+@@ -90,7 +95,294 @@ size_t hybris_count_tls(void* segment_addr, size_t segment_size) {
+     return hybris_count_tls_arch(segment_addr, segment_size);
+ }
+ 
++static uintptr_t g_exclusion_start;
++static uintptr_t g_exclusion_end;
++
++void hybris_tls_set_exclusion_range(uintptr_t start, uintptr_t end) {
++    g_exclusion_start = start;
++    g_exclusion_end = end;
++}
++
++int hybris_tls_address_excluded(uintptr_t address) {
++    return g_exclusion_start < g_exclusion_end &&
++           address >= g_exclusion_start && address < g_exclusion_end;
++}
++
++static const Elf64_Sym* find_dynamic_symbol(const char* map, size_t map_size,
++                                            const Elf64_Ehdr* ehdr,
++                                            const char* symbol_name) {
++    if (ehdr->e_shoff == 0 || ehdr->e_shnum == 0 ||
++        ehdr->e_shoff + (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > map_size)
++        return NULL;
++
++    const Elf64_Shdr* sections = (const Elf64_Shdr*)(map + ehdr->e_shoff);
++
++    for (size_t i = 0; i < ehdr->e_shnum; i++) {
++        const Elf64_Shdr* dynsym = &sections[i];
++
++        if (dynsym->sh_type != SHT_DYNSYM || dynsym->sh_link >= ehdr->e_shnum)
++            continue;
++        if (dynsym->sh_offset + dynsym->sh_size > map_size)
++            continue;
++
++        const Elf64_Shdr* strtab = &sections[dynsym->sh_link];
++        if (strtab->sh_offset + strtab->sh_size > map_size)
++            continue;
++
++        const Elf64_Sym* symbols = (const Elf64_Sym*)(map + dynsym->sh_offset);
++        const char* strings = map + strtab->sh_offset;
++        const size_t count = dynsym->sh_size / sizeof(Elf64_Sym);
++
++        for (size_t j = 0; j < count; j++) {
++            if (symbols[j].st_name == 0 || symbols[j].st_name >= strtab->sh_size)
++                continue;
++            if (symbols[j].st_shndx == SHN_UNDEF)
++                continue;
++            if (strcmp(strings + symbols[j].st_name, symbol_name) == 0)
++                return &symbols[j];
++        }
++    }
++    return NULL;
++}
++
++int hybris_tls_find_exported_range(const char* path, uintptr_t load_bias,
++                                   const char* start_symbol, const char* end_symbol,
++                                   uintptr_t* start, uintptr_t* end) {
++    struct stat status;
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++
++    if (fd < 0)
++        return 0;
++    if (fstat(fd, &status) != 0 || status.st_size < (off_t)sizeof(Elf64_Ehdr)) {
++        close(fd);
++        return 0;
++    }
++
++    size_t map_size = (size_t)status.st_size;
++    const char* map = mmap(NULL, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
++    close(fd);
++    if (map == MAP_FAILED)
++        return 0;
++
++    int found = 0;
++    const Elf64_Ehdr* ehdr = (const Elf64_Ehdr*)map;
++
++    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) == 0 &&
++        ehdr->e_ident[EI_CLASS] == ELFCLASS64) {
++        const Elf64_Sym* start_sym = find_dynamic_symbol(map, map_size, ehdr, start_symbol);
++        const Elf64_Sym* end_sym = find_dynamic_symbol(map, map_size, ehdr, end_symbol);
++
++        if (start_sym != NULL && end_sym != NULL &&
++            end_sym->st_value > start_sym->st_value) {
++            *start = load_bias + (uintptr_t)start_sym->st_value;
++            *end = load_bias + (uintptr_t)end_sym->st_value;
++            found = 1;
++        }
++    }
++
++    munmap((void*)map, map_size);
++    return found;
++}
++
++int hybris_tls_fips_bypass_enabled(void) {
++    const char* value = getenv("HYBRIS_TLS_FIPS_BYPASS");
++    return value != NULL && *value != '\0' && strcmp(value, "0") != 0;
++}
++
++int hybris_tls_patching_skipped(const char* library_name) {
++    const char* list = getenv("HYBRIS_TLS_SKIP");
++    if (list == NULL || *list == '\0' || library_name == NULL || *library_name == '\0')
++        return 0;
++
++    const char* base = strrchr(library_name, '/');
++    base = (base != NULL) ? base + 1 : library_name;
++
++    char tokens[512];
++    snprintf(tokens, sizeof(tokens), "%s", list);
++    for (char* token = strtok(tokens, ","); token != NULL; token = strtok(NULL, ",")) {
++        while (*token == ' ' || *token == '\t')
++            token++;
++        if (*token != '\0' && strcmp(token, base) == 0) {
++            fprintf(stderr, "HYBRIS: HYBRIS_TLS_SKIP matched %s, leaving its text unpatched\n", base);
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static const uint8_t* find_bytes(const uint8_t* haystack, size_t haystack_size,
++                                 const uint8_t* needle, size_t needle_size) {
++    if (needle_size == 0 || haystack_size < needle_size)
++        return NULL;
++    for (size_t i = 0; i + needle_size <= haystack_size; i++) {
++        if (memcmp(haystack + i, needle, needle_size) == 0)
++            return haystack + i;
++    }
++    return NULL;
++}
++
++static int protection_for(uintptr_t address) {
++    FILE* maps = fopen("/proc/self/maps", "r");
++    char line[512];
++    int prot = -1;
++
++    if (maps == NULL)
++        return -1;
++    while (fgets(line, sizeof(line), maps) != NULL) {
++        unsigned long start = 0;
++        unsigned long end = 0;
++        char perms[8] = "";
++
++        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3)
++            continue;
++        if (address < start || address >= end)
++            continue;
++        prot = 0;
++        if (perms[0] == 'r') prot |= PROT_READ;
++        if (perms[1] == 'w') prot |= PROT_WRITE;
++        if (perms[2] == 'x') prot |= PROT_EXEC;
++        break;
++    }
++    fclose(maps);
++    return prot;
++}
++
++static int is_adrp(uint32_t insn) {
++    return (insn & 0x9f000000) == 0x90000000;
++}
++
++static int is_add_imm64(uint32_t insn) {
++    return (insn & 0xff800000) == 0x91000000;
++}
++
++static int is_branch_cond(uint32_t insn) {
++    return (insn & 0x7e000000) == 0x34000000 || (insn & 0x7e000000) == 0x36000000;
++}
++
++int hybris_tls_bypass_fips_self_test(const char* path, uintptr_t load_bias) {
++    static const char name[] = "FIPS integrity test";
++    struct stat status;
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++
++    if (fd < 0 || fstat(fd, &status) != 0 || status.st_size < (off_t)sizeof(Elf64_Ehdr)) {
++        if (fd >= 0)
++            close(fd);
++        return 0;
++    }
++
++    size_t map_size = (size_t)status.st_size;
++    const char* map = mmap(NULL, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
++    close(fd);
++    if (map == MAP_FAILED)
++        return 0;
++
++    const Elf64_Ehdr* ehdr = (const Elf64_Ehdr*)map;
++    int result = 0;
++    const uint8_t* name_hit = NULL;
++    uintptr_t name_address = 0;
++    const Elf64_Shdr* text_sections[4] = { 0 };
++    size_t text_count = 0;
++
++    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
++        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
++        ehdr->e_shoff + (uint64_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > map_size)
++        goto out;
++
++    name_hit = find_bytes((const uint8_t*)map, map_size, (const uint8_t*)name, sizeof(name));
++    if (name_hit == NULL)
++        goto out;
++
++    {
++        uint64_t name_offset = (uint64_t)(name_hit - (const uint8_t*)map);
++        const Elf64_Shdr* sections = (const Elf64_Shdr*)(map + ehdr->e_shoff);
++
++        for (size_t i = 0; i < ehdr->e_shnum; i++) {
++            const Elf64_Shdr* section = &sections[i];
++
++            if ((section->sh_flags & SHF_ALLOC) != 0 &&
++                name_offset >= section->sh_offset &&
++                name_offset < section->sh_offset + section->sh_size)
++                name_address = load_bias + section->sh_addr + (name_offset - section->sh_offset);
++            if ((section->sh_flags & SHF_EXECINSTR) != 0 &&
++                section->sh_type == SHT_PROGBITS && text_count < 4)
++                text_sections[text_count++] = section;
++        }
++    }
++    if (name_address == 0)
++        goto out;
++
++    for (size_t s = 0; s < text_count && !result; s++) {
++        const Elf64_Shdr* section = text_sections[s];
++        uint32_t* code = (uint32_t*)(load_bias + section->sh_addr);
++        size_t count = section->sh_size / sizeof(uint32_t);
++
++        for (size_t i = 0; i + 8 < count; i++) {
++            uint32_t adrp = code[i];
++            int rd;
++            int64_t imm;
++
++            if (!is_adrp(adrp))
++                continue;
++
++            rd = adrp & 0x1f;
++            imm = ((int64_t)((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
++            if (imm & (1 << 20))
++                imm -= (1 << 21);
++            {
++                uint64_t page = ((uintptr_t)&code[i] & ~(uintptr_t)0xfff) + (imm << 12);
++
++                for (size_t k = 1; k <= 4; k++) {
++                    uint32_t add = code[i + k];
++                    uint64_t value;
++
++                    if (!is_add_imm64(add) || ((add >> 5) & 0x1f) != (uint32_t)rd)
++                        continue;
++                    if (add & 0x400000)
++                        value = (uint64_t)((add >> 10) & 0xfff) << 12;
++                    else
++                        value = (add >> 10) & 0xfff;
++                    if (page + value != name_address)
++                        continue;
++
++                    for (size_t j = k + 1; j <= k + 8; j++) {
++                        uint32_t branch = code[i + j];
++
++                        if (!is_branch_cond(branch))
++                            continue;
++                        {
++                            uintptr_t target = (uintptr_t)&code[i + j];
++                            uintptr_t page_start = target & ~(uintptr_t)4095;
++                            int prot = protection_for(target);
++
++                            if (prot < 0)
++                                prot = PROT_READ | PROT_EXEC;
++                            if (mprotect((void*)page_start, 4096, prot | PROT_WRITE) != 0)
++                                break;
++                            code[i + j] = 0xd503201f;
++                            __builtin___clear_cache((char*)target, (char*)target + 4);
++                            mprotect((void*)page_start, 4096, prot);
++                            result = 1;
++                            break;
++                        }
++                    }
++                    if (result)
++                        break;
++                }
++            }
++            if (result)
++                break;
++        }
++    }
++
++out:
++    munmap((void*)map, map_size);
++    return result;
++}
++
+ void hybris_patch_tls(void* segment_addr, size_t segment_size, const char* library_name) {
++    if (hybris_tls_patching_skipped(library_name))
++        return;
++
+     HYBRIS_DEBUG_LOG(HOOKS, "Patching TLS accesses in %s", library_name);
+ 
+     int tls_offset = hybris_calculate_tls_offset();
+diff --git a/hybris/common/tls_patcher.h b/hybris/common/tls_patcher.h
+index e2c890e..4f6e15e 100644
+--- a/hybris/common/tls_patcher.h
++++ b/hybris/common/tls_patcher.h
+@@ -19,6 +19,7 @@
+ #define TLS_PATCHER_H
+ 
+ #include <stddef.h>
++#include <stdint.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -28,6 +29,24 @@ typedef void (*hybris_tls_patcher_t)(void* segment_addr, size_t segment_size, co
+ typedef void (*hybris_register_thunk_region_t)(void* start, size_t size);
+ typedef size_t (*hybris_count_tls_t)(void* segment_addr, size_t segment_size);
+ 
++/* Nonzero when HYBRIS_TLS_SKIP (comma-separated basenames) names this library. */
++int hybris_tls_patching_skipped(const char* library_name);
++
++/* Text range exempted from patching (exported FIPS builds hash their own code). */
++void hybris_tls_set_exclusion_range(uintptr_t start, uintptr_t end);
++int hybris_tls_address_excluded(uintptr_t address);
++
++/* Nonzero when HYBRIS_TLS_FIPS_BYPASS enables neutralizing the text self test. */
++int hybris_tls_fips_bypass_enabled(void);
++
++/* Resolve two exported symbol addresses from a mapped ELF library. */
++int hybris_tls_find_exported_range(const char* path, uintptr_t load_bias,
++                                   const char* start_symbol, const char* end_symbol,
++                                   uintptr_t* start, uintptr_t* end);
++
++/* NOP the branch that rejects the FIPS text integrity comparison. */
++int hybris_tls_bypass_fips_self_test(const char* path, uintptr_t load_bias);
++
+ /* Function pointers passed from hooks.c to the Android linker */
+ struct hybris_tls_patcher_funcs {
+     hybris_tls_patcher_t patch_tls;
+diff --git a/hybris/common/tls_patcher_aarch64.c b/hybris/common/tls_patcher_aarch64.c
+index 00efd05..74f2c54 100644
+--- a/hybris/common/tls_patcher_aarch64.c
++++ b/hybris/common/tls_patcher_aarch64.c
+@@ -47,6 +47,8 @@ static size_t hybris_count_tls_arch(void* segment_addr, size_t segment_size) {
+     size_t mrs_count = 0;
+ 
+     for (size_t i = 0; i < count; i++) {
++        if (hybris_tls_address_excluded((uintptr_t)&text[i]))
++            continue;
+         if (is_mrs_tpidr_el0(text[i]))
+             mrs_count++;
+     }
+@@ -121,6 +123,8 @@ static void hybris_patch_tls_arch(void* segment_addr, size_t segment_size, int t
+     int patches_applied = 0;
+ 
+     for (size_t i = 0; i < count; i++) {
++        if (hybris_tls_address_excluded((uintptr_t)&text[i]))
++            continue;
+         if (!is_mrs_tpidr_el0(text[i]))
+             continue;
+ 
