@@ -11,7 +11,7 @@ jobs:
   source-checks:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5963a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Test loader API
         run: make check
       - name: Check scripts and verifier
